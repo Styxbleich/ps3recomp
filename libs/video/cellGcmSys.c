@@ -1066,7 +1066,8 @@ void ppu_gcm_pump(void)
 
 /* Back-compat: the old direct entry points now just mark a tick pending (so any
  * caller other than the ticker still works) -- delivery stays on the main thread. */
-void cellGcmTickVBlank(void) { s_vblank_count++; GCM_PENDING_SET(1); }
+static volatile int s_vsync_hold;   /* defined with gcm_rsx_process_fifo_unlocked */
+void cellGcmTickVBlank(void) { s_vblank_count++; s_vsync_hold = 0; GCM_PENDING_SET(1); }
 /* Only deliver a flip completion when a flip is actually outstanding.
  *
  * Ticking unconditionally at 60 Hz fires the guest's flip handler even when
@@ -2444,8 +2445,26 @@ static int gcm_report_hold(void)
 /* The diagnostic switches below are tested on every drain pass, and GCM_RECDBG
  * on every semaphore method. getenv walks the whole environment and showed in
  * RSX-thread profiles, so each is read once and cached, like the other knobs. */
+/* VSYNC flip hold. With cellGcmSetFlipMode(CELL_GCM_DISPLAY_VSYNC) the real RSX
+ * stalls at a flip until the next vertical blank, so nothing the title queued
+ * behind the flip -- the labels and semaphores its frame loop waits on -- can
+ * happen sooner. The walker already stops at a flip, but the next drain (every
+ * few ms) went straight past it, and a title that paces itself on those labels
+ * ran uncapped: the Sly Collection menu scrolled at ~125 fps instead of 60.
+ * Hold the walker after a flip until cellGcmTickVBlank. A badly backlogged FIFO
+ * still drains on (that path never sets the hold). PS3RECOMP_GCM_VSYNC_HOLD=0
+ * turns it off. */
+static volatile int s_vsync_hold = 0;
+static int gcm_vsync_hold_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3RECOMP_GCM_VSYNC_HOLD"); on = !(e && e[0] == '0'); }
+    return on && s_flip_mode == CELL_GCM_DISPLAY_VSYNC;
+}
+
 static void gcm_rsx_process_fifo_unlocked(void)
 {
+    if (s_vsync_hold) return;
     { static unsigned _n = 0; static unsigned long long _t0 = 0;
       extern unsigned long long ps3_ms_now(void);
       _n++;
@@ -2727,8 +2746,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
              * 3 MB ring at boot, wraps, and a walker stopping at every flip
              * then crawled ~1 KB a tick while the title wrote over the
              * commands ahead of it. */
-            if (gcm_fifo_backlog(put, s_fifo_getoff) < GCM_FIFO_CATCHUP_BYTES)
-                { why = "flip"; break; }
+            if (gcm_fifo_backlog(put, s_fifo_getoff) < GCM_FIFO_CATCHUP_BYTES) {
+                if (gcm_vsync_hold_enabled()) s_vsync_hold = 1;
+                why = "flip"; break;
+            }
             continue;
         }
 
