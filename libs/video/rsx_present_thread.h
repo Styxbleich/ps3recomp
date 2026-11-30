@@ -101,6 +101,15 @@ static inline void rsx_present_thread_unsupported(const char *backend, const cha
 #if defined(_WIN32)
 
 typedef struct rsx_present_thread rsx_present_thread;
+#include <time.h>
+/* The backends' present-timing hooks call this on every host; the POSIX
+ * definition below is not compiled here, which broke the Windows Vulkan build. */
+static inline uint64_t rsx_present_thread_now(void)
+{
+    struct timespec t;
+    timespec_get(&t, TIME_UTC);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
 static inline rsx_present_thread *rsx_present_thread_create(const rsx_present_hooks *hooks, uint32_t depth)
 { (void)hooks; (void)depth; rsx_present_thread_unsupported("windows", "no POSIX threads"); return NULL; }
 static inline int  rsx_present_thread_submit(rsx_present_thread *pt, uint32_t surface)
