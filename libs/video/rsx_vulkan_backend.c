@@ -114,7 +114,8 @@
     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw) \
     X(vkCmdSetStencilReference) X(vkCmdSetDepthBounds) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants) \
     X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) \
-    X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkCmdBlitImage)
+    X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkCmdBlitImage) \
+    X(vkCreateComputePipelines) X(vkCmdDispatch)
 /* Window-system entry points, loaded only when a window was requested, so a
  * headless run never depends on a driver that can present. */
 #define VK_WSI_INSTANCE_FNS(X) \
@@ -633,6 +634,7 @@ static void vk_device_idle(void)
 /* A full execution and memory dependency on everything submitted before
  * this command buffer, the present's copy included. */
 static void vk_rpc_close(void);   /* render-pass continuation, below */
+static void vk_dac_reset_sets(void);   /* depth_as_color, below */
 static void vk_cmd_after_everything(VkCommandBuffer cb)
 {
     if (cb == s_vk.cmd) vk_rpc_close();
@@ -700,6 +702,7 @@ static int vk_submit_and_wait(void)
     const uint64_t t0 = stats ? vk_now_ns() : 0;
     VK_CHECK(vk_queue_submit(&si, s_vk.fence), "vkQueueSubmit");
     VK_CHECK(pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    vk_dac_reset_sets();            /* depth_as_color's descriptor sets: nothing in flight */
     if (stats) {
         const uint64_t t1 = vk_now_ns();
         s_sw_wait_ms += (t1 - t0) / 1e6; s_sw_count++;
@@ -2532,6 +2535,9 @@ typedef struct vk_eng_obj {
     u8       cube;                   /* TEXTURE: six layers, a CUBE view    */
     u8       snapshot;               /* COLOR: a feedback copy, never a target */
     u32      mips;                   /* TEXTURE: levels the image was created with */
+    u8       pinned;                 /* COLOR: owned by a depth target (its depth_as_color
+                                        output); texture_release leaves it alone */
+    u32      conv;                   /* DEPTH: that depth_as_color object, or 0 */
 } vk_eng_obj;
 
 static vk_eng_obj s_eobj[VK_ENG_MAX_OBJ];
@@ -2747,6 +2753,11 @@ static void vk_eng_release(void* user, u32 handle)
         s_eobj[handle].surface = 0;
         if (vk_eng_get(snap, VK_ENG_TEXTURE)) vk_eng_release(user, snap);
     }
+    if (s_eobj[handle].kind == VK_ENG_DEPTH && s_eobj[handle].conv) {
+        const u32 conv = s_eobj[handle].conv;
+        s_eobj[handle].conv = 0;
+        if (vk_eng_get(conv, VK_ENG_COLOR)) { s_eobj[conv].pinned = 0; vk_eng_release(user, conv); }
+    }
     if (s_eobj[handle].kind == VK_ENG_COLOR && s_eobj[handle].snapshot) {
         /* Never an attachment, so no framebuffer names it; the image goes
          * back to the pool for the next feedback draw. */
@@ -2785,6 +2796,9 @@ static int vk_eng_release_kind_ok(u32 handle, int want_color, int want_depth)
 }
 static void vk_eng_texture_release(void* user, u32 handle)
 {
+    /* A depth target's depth_as_color output is returned again on every
+     * request; the engine's release of the "previous" one is a no-op. */
+    if (handle && handle < VK_ENG_MAX_OBJ && s_eobj[handle].pinned) return;
     if (vk_eng_release_kind_ok(handle, 0, 0)) vk_eng_release(user, handle);
 }
 static void vk_eng_color_target_release(void* user, u32 handle)
@@ -3572,6 +3586,152 @@ static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
     }
     return rc ? 0 : snap;
 }
+
+/* ---- depth_as_color --------------------------------------------------------
+ * A Z24S8 depth target read as a linear A8R8G8B8 texture (a deferred renderer
+ * rebuilding depth from the bytes: Sly Cooper's 2xMSAA depth resolve). Without
+ * this the engine stores the depth into guest memory every frame -- a GPU wait,
+ * a CPU conversion of 2560x720 texels, then a decode and re-upload of the
+ * texture -- which was ~15% of Sly's FIFO thread. Here: the depth snapshot
+ * (depth -> R32F, two GPU copies) and one compute pass into RGBA8 with the
+ * texels the decode would give (vulkan/rsx_vk_depth_argb.comp), in command
+ * order. The engine samples it through surface_view's crossbar.
+ *
+ * The engine asks again whenever the depth changed and releases the previous
+ * object, i.e. every frame. Creating and destroying an image (and its views)
+ * each time would flush the batch mid-frame, so each depth target owns ONE
+ * output object (`conv`), refilled in place and returned every time; it is
+ * `pinned`, so the engine's release of the "previous" one leaves it alone, and
+ * it goes with its depth target. */
+#include "vulkan/rsx_vk_depth_argb_comp.spv.h"
+static struct {
+    int failed;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout layout;
+    VkPipeline pipe;
+    VkDescriptorPool pool;
+    u32 sets;
+} s_dac;
+#define VK_DAC_MAX_SETS 64u
+
+static int vk_dac_init(void)
+{
+    if (s_dac.pipe) return 1;
+    if (s_dac.failed) return 0;
+    s_dac.failed = 1;
+    VkDescriptorSetLayoutBinding b[2] = {
+        { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+    };
+    VkDescriptorSetLayoutCreateInfo dli = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                            .bindingCount = 2, .pBindings = b };
+    VkPushConstantRange pr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 8 };
+    VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DAC_MAX_SETS },
+                                   { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DAC_MAX_SETS } };
+    VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                       .maxSets = VK_DAC_MAX_SETS, .poolSizeCount = 2, .pPoolSizes = ps };
+    VkShaderModuleCreateInfo smi = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                     .codeSize = sizeof rsx_vk_depth_argb_comp_spv,
+                                     .pCode = rsx_vk_depth_argb_comp_spv };
+    VkShaderModule sm = VK_NULL_HANDLE;
+    if (pvkCreateDescriptorSetLayout(s_vk.device, &dli, NULL, &s_dac.dsl) != VK_SUCCESS) return 0;
+    VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                       .setLayoutCount = 1, .pSetLayouts = &s_dac.dsl,
+                                       .pushConstantRangeCount = 1, .pPushConstantRanges = &pr };
+    if (pvkCreatePipelineLayout(s_vk.device, &pli, NULL, &s_dac.layout) != VK_SUCCESS ||
+        pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_dac.pool) != VK_SUCCESS ||
+        pvkCreateShaderModule(s_vk.device, &smi, NULL, &sm) != VK_SUCCESS)
+        return 0;
+    VkComputePipelineCreateInfo cpi = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main" },
+        .layout = s_dac.layout };
+    const VkResult r = pvkCreateComputePipelines(s_vk.device, VK_NULL_HANDLE, 1, &cpi, NULL, &s_dac.pipe);
+    pvkDestroyShaderModule(s_vk.device, sm, NULL);
+    if (r != VK_SUCCESS) { VK_LOG("depth_as_color: compute pipeline failed (%d)\n", (int)r); return 0; }
+    s_dac.failed = 0;
+    VK_LOG("depth_as_color: GPU depth -> A8R8G8B8 conversion on\n");
+    return 1;
+}
+
+/* Called once every submission has completed (vk_submit_and_wait). */
+static void vk_dac_reset_sets(void)
+{
+    if (s_dac.sets) { pvkResetDescriptorPool(s_vk.device, s_dac.pool, 0); s_dac.sets = 0; }
+}
+
+static u32 vk_eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fmt)
+{
+    static int off = -1;
+    if (off < 0) { const char* e = getenv("PS3RECOMP_VK_DEPTH_AS_COLOR"); off = e && e[0] == '0'; }
+    if (off || rsx_fmt != 0x85u /* RSX_TEX_FMT_A8R8G8B8 */ || !vk_dac_init()) return 0;
+    vk_eng_obj* z = vk_eng_get(depth, VK_ENG_DEPTH);
+    if (!z || !w || !h || w > z->w || h > z->h) return 0;
+
+    /* The output object: this depth target's, at this size. */
+    u32 hd = z->conv;
+    vk_eng_obj* o = vk_eng_get(hd, VK_ENG_COLOR);
+    if (!o || o->w != w || o->h != h) {
+        if (o) { o->pinned = 0; vk_eng_release(user, hd); }
+        z = vk_eng_get(depth, VK_ENG_DEPTH);
+        z->conv = 0;
+        hd = vk_eng_alloc();
+        if (!hd) return 0;
+        o = &s_eobj[hd];
+        if (vk_create_image(&o->im, VK_FORMAT_R8G8B8A8_UNORM, w, h,
+                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
+            vk_destroy_image(&o->im); memset(o, 0, sizeof *o); return 0;
+        }
+        o->kind = VK_ENG_COLOR; o->snapshot = 1; o->pinned = 1;
+        o->fmt = VK_FORMAT_R8G8B8A8_UNORM; o->bpp = 4; o->w = w; o->h = h;
+        if (vk_begin()) return 0;
+        vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+        if (vk_submit_and_wait()) return 0;
+        z = vk_eng_get(depth, VK_ENG_DEPTH);
+        z->conv = hd;
+    }
+
+    /* Depth as floats, in command order (joins the batch when batching). */
+    const u32 snap = vk_eng_depth_snapshot(user, depth, w, h);
+    const vk_eng_obj* t = vk_eng_get(snap, VK_ENG_TEXTURE);
+    if (!t) return 0;
+
+    if (s_dac.sets >= VK_DAC_MAX_SETS) {
+        if (s_eb_pending) vk_eng_flush();        /* submits and waits: resets the pool */
+        else vk_dac_reset_sets();                /* nothing in flight */
+    }
+    VkDescriptorSet set;
+    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                        .descriptorPool = s_dac.pool, .descriptorSetCount = 1,
+                                        .pSetLayouts = &s_dac.dsl };
+    if (pvkAllocateDescriptorSets(s_vk.device, &dai, &set) != VK_SUCCESS) return 0;
+    s_dac.sets++;
+    VkDescriptorImageInfo in  = { s_vk.sampler, t->im.view, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo out = { VK_NULL_HANDLE, o->im.view, VK_IMAGE_LAYOUT_GENERAL };
+    VkWriteDescriptorSet wr[2] = {
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &in },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &out },
+    };
+    pvkUpdateDescriptorSets(s_vk.device, 2, wr, 0, NULL);
+
+    const int batch = vk_eb_active();
+    if (!(batch && s_eb_pending) && vk_begin()) return 0;
+    vk_cmd_after_everything(s_vk.cmd);          /* the snapshot written; earlier reads of `o` done */
+    pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_dac.pipe);
+    pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_dac.layout, 0, 1, &set, 0, NULL);
+    const u32 size[2] = { w, h };
+    pvkCmdPushConstants(s_vk.cmd, s_dac.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof size, size);
+    pvkCmdDispatch(s_vk.cmd, (w + 7u) / 8u, (h + 7u) / 8u, 1);
+    vk_cmd_after_everything(s_vk.cmd);          /* visible to the draws that sample it */
+    if (batch) { if (++s_eb_pending >= vk_eb_max()) vk_eng_flush(); }
+    else if (vk_submit_and_wait()) return 0;
+    return hd;
+}
+
 /* The depth aspect of a D32_SFLOAT target copies out as 32-bit floats, which
  * is what the engine asks for; other depth formats report failure. */
 static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32 h,
@@ -4679,6 +4839,7 @@ static const rsx_draw_backend s_vk_engine_backend = {
     .depth_target_create  = vk_eng_depth_target_create,
     .depth_target_release = vk_eng_depth_target_release,
     .depth_snapshot       = vk_eng_depth_snapshot,
+    .depth_as_color       = vk_eng_depth_as_color,
     .color_snapshot       = vk_eng_color_snapshot,
     .pipeline_create      = vk_eng_pipeline_create,
     .pipeline_release     = vk_eng_pipeline_release,

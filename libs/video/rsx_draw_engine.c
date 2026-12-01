@@ -1330,6 +1330,17 @@ static u32 eng_zdepth_as_color(u32 slot, const rsx_dsp_texture* t)
     const int z16 = z->zfmt == 1u;      /* SURFACE_FORMAT Z16 */
     const int bytes = base_fmt == RSX_TEX_FMT_A8R8G8B8 && !z16 && !rsx_texture_argb_is_rgba();
     const int d16 = base_fmt == RSX_TEX_FMT_DEPTH16 && z16;
+    /* RSX_DEPTH_AS_COLOR_LOG=1: say once why a depth read takes the store
+     * through guest memory instead. */
+    { static int lg = -1, said;
+      if (lg < 0) { const char* e = getenv("RSX_DEPTH_AS_COLOR_LOG"); lg = e && e[0] == '1'; }
+      if (lg && !said) { said = 1;
+          fprintf(stderr, "[rsx engine] depth read: fmt=0x%X base=0x%X zfmt=%u bytes=%d d16=%d via_guest=%d hook=%d view=%d "
+                  "handle=%u linear=%d cube=%u dim=%u mips=%u tex=%ux%u used=%ux%u pitch tex=%u z=%u argb_is_rgba=%d\n",
+                  t->format, base_fmt, z->zfmt, bytes, d16, s_depth_via_guest, g.be->depth_as_color != NULL,
+                  g.be->surface_view != NULL, z->handle, !!(t->format & RSX_TEX_FMT_LINEAR), (unsigned)t->cubemap,
+                  (unsigned)t->dimension, (unsigned)t->mipmaps, t->width, t->height, z->used_w, z->used_h,
+                  t->pitch, z->pitch, rsx_texture_argb_is_rgba()); } }
     if (s_depth_via_guest || !g.be->depth_as_color || !g.be->surface_view ||
         !z->handle || !(bytes || d16) || !(t->format & RSX_TEX_FMT_LINEAR) ||
         t->cubemap || t->dimension == 3 || t->mipmaps > 1)
