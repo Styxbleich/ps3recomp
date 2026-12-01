@@ -1506,12 +1506,20 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
     s_rumble[port_no].hi = hi;
 
 #if PAD_BACKEND_XINPUT
-    /* XInput keeps the motors at what they were last set to: no renewal. */
-    if (s_host_state[port_no].connected) {
+    /* XInput keeps the motors at what they were last set to: no renewal, and
+     * no resend of an unchanged level. Titles call this every frame (Sly
+     * Cooper does, motors off), and XInputSetState is a driver IOCTL costing
+     * ~1 ms -- about 5% of the main thread spent re-sending zeros. */
+    static u32 s_xi_sent[PAD_MAX_HOST_PORTS];      /* (lo<<16|hi) + 1, 0 = never */
+    const u32 want = ((u32)lo << 16 | hi) + 1u;
+    if (s_host_state[port_no].connected && s_xi_sent[port_no] != want) {
         XINPUT_VIBRATION vib;
         vib.wLeftMotorSpeed  = (WORD)lo;
         vib.wRightMotorSpeed = (WORD)hi;
-        if (p_xi_set_state) p_xi_set_state((DWORD)port_no, &vib);
+        if (p_xi_set_state && p_xi_set_state((DWORD)port_no, &vib) == ERROR_SUCCESS)
+            s_xi_sent[port_no] = want;
+    } else if (!s_host_state[port_no].connected) {
+        s_xi_sent[port_no] = 0;                     /* resend after a reconnect */
     }
 #endif
 

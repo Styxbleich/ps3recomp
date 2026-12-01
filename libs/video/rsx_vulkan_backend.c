@@ -632,8 +632,10 @@ static void vk_device_idle(void)
 
 /* A full execution and memory dependency on everything submitted before
  * this command buffer, the present's copy included. */
+static void vk_rpc_close(void);   /* render-pass continuation, below */
 static void vk_cmd_after_everything(VkCommandBuffer cb)
 {
+    if (cb == s_vk.cmd) vk_rpc_close();
     VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
                            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
@@ -641,8 +643,29 @@ static void vk_cmd_after_everything(VkCommandBuffer cb)
                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
 }
 
+/* Render-pass continuation for batched engine draws (PS3RECOMP_VK_RP_MERGE,
+ * default on; =0 restores one render pass and a full barrier per draw).
+ *
+ * Each batched draw used to record a full ALL_COMMANDS memory barrier, image
+ * barriers on its targets, then BeginRenderPass / one draw / EndRenderPass.
+ * Sly Cooper's ~1500 draws a frame made that ~12 ms of GPU time per frame on an
+ * RTX 3060 -- the walker spent ~470 ms of every second waiting on fences.
+ * Consecutive draws into the same render pass and framebuffer are ordered
+ * among themselves by the attachments' rasterization order, so the pass is
+ * left open across them. It is closed (and the next draw takes the full
+ * barrier again) by anything else that records into the command buffer -- every
+ * such site begins with vk_cmd_after_everything or vk_barrier_image_on, or
+ * goes through vk_begin / vk_submit_and_wait -- and by a draw that samples an
+ * image it is also rendering into. */
+static struct { int open; VkRenderPass rp; VkFramebuffer fb; } s_rpc;
+static void vk_rpc_close(void)
+{
+    if (s_rpc.open) { pvkCmdEndRenderPass(s_vk.cmd); s_rpc.open = 0; }
+}
+
 static int vk_begin(void)
 {
+    vk_rpc_close();
     if (s_eb_pending) vk_eng_flush();
     VK_CHECK(pvkResetCommandBuffer(s_vk.cmd, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -655,14 +678,39 @@ static int vk_begin(void)
     return 0;
 }
 
+/* PS3RECOMP_VK_SUBMIT_STATS=1: time spent blocked in vk_submit_and_wait, and
+ * how many submissions, printed about once a second. Answers "is the walker
+ * waiting on the GPU or on something else". */
+static double s_sw_wait_ms; static unsigned s_sw_count; static uint64_t s_sw_last_ns;
+static uint64_t vk_now_ns(void)
+{
+    struct timespec t; timespec_get(&t, TIME_UTC);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
 static int vk_submit_and_wait(void)
 {
+    static int stats = -1;
+    if (stats < 0) { const char* e = getenv("PS3RECOMP_VK_SUBMIT_STATS"); stats = e && e[0] == '1'; }
+    vk_rpc_close();
     VK_CHECK(pvkEndCommandBuffer(s_vk.cmd), "vkEndCommandBuffer");
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                         .commandBufferCount = 1, .pCommandBuffers = &s_vk.cmd };
     VK_CHECK(pvkResetFences(s_vk.device, 1, &s_vk.fence), "vkResetFences");
+    const uint64_t t0 = stats ? vk_now_ns() : 0;
     VK_CHECK(vk_queue_submit(&si, s_vk.fence), "vkQueueSubmit");
     VK_CHECK(pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    if (stats) {
+        const uint64_t t1 = vk_now_ns();
+        s_sw_wait_ms += (t1 - t0) / 1e6; s_sw_count++;
+        if (!s_sw_last_ns) s_sw_last_ns = t1;
+        if (t1 - s_sw_last_ns >= 1000000000ull) {
+            const double secs = (t1 - s_sw_last_ns) / 1e9;
+            fprintf(stderr, "[vk-submit] %.1f submits/s, blocked %.1f ms/s (%.2f ms per submit)\n",
+                    s_sw_count / secs, s_sw_wait_ms / secs, s_sw_count ? s_sw_wait_ms / s_sw_count : 0.0);
+            s_sw_wait_ms = 0; s_sw_count = 0; s_sw_last_ns = t1;
+        }
+    }
     return 0;
 }
 
@@ -671,6 +719,7 @@ static int vk_submit_and_wait(void)
 static void vk_barrier_image_on(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect,
                                 VkImageLayout old_layout)
 {
+    if (cb == s_vk.cmd) vk_rpc_close();
     VkImageMemoryBarrier b = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
@@ -4525,14 +4574,33 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
         }
         if (batched && !set) batched = 0;
     }
+    int continue_pass = 0;
     if (batched) {
         memcpy((u8*)s_eb.vb.ptr + voff, vertices, (size_t)vbytes);
         if (ibytes) memcpy((u8*)s_eb.ib.ptr + ioff, indices, (size_t)ibytes);
         vbuf = s_eb.vb.buf; ibuf = s_eb.ib.buf;
-        if (!s_eb_pending && vk_begin()) return;
-        /* Earlier draws of this batch may have rendered what this one samples
-         * or blends over: order it after all of them. */
-        vk_cmd_after_everything(s_vk.cmd);
+        static int merge = -1;
+        if (merge < 0) { const char* e = getenv("PS3RECOMP_VK_RP_MERGE"); merge = !(e && e[0] == '0'); }
+        if (merge && s_eb_pending && s_rpc.open && s_rpc.rp == rp && s_rpc.fb == fb) {
+            /* Same pass: continue it unless this draw samples an image it is
+             * also rendering into (or its depth), which needs the barrier. */
+            continue_pass = 1;
+            for (u32 u = 0; u < RSX_MAX_TEXTURES && continue_pass; u++) {
+                if (!((s_e2.tex_mask >> u) & 1u)) continue;
+                const u32 th = s_e2.tex[u];
+                if (!th || th >= VK_ENG_MAX_OBJ) continue;
+                const VkImage ti = s_eobj[th].im.img;
+                if (zo && ti == zo->im.img) continue_pass = 0;
+                for (u32 i = 0; i < n; i++)
+                    if (ti == s_eobj[s_eng_bound.rt[i]].im.img) continue_pass = 0;
+            }
+        }
+        if (!continue_pass) {
+            if (!s_eb_pending && vk_begin()) return;
+            /* Earlier draws of this batch may have rendered what this one samples
+             * or blends over: order it after all of them. */
+            vk_cmd_after_everything(s_vk.cmd);
+        }
     } else {
         if (s_eb_pending) vk_eng_flush();
         if (vk_ensure_vertex_buffer(vbytes)) return;
@@ -4549,14 +4617,16 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
         if (!set) return;
         if (vk_begin()) return;
     }
-    /* Everything submitted before is complete (each submission is waited
-     * on); this orders memory for the surfaces this draw touches. */
-    for (u32 i = 0; i < n; i++)
-        vk_barrier_image(s_eobj[s_eng_bound.rt[i]].im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
-    VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-                                  .renderPass = rp, .framebuffer = fb,
-                                  .renderArea = { { 0, 0 }, { w, h } } };
-    pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    if (!continue_pass) {
+        /* Everything submitted before is complete (each submission is waited
+         * on); this orders memory for the surfaces this draw touches. */
+        for (u32 i = 0; i < n; i++)
+            vk_barrier_image(s_eobj[s_eng_bound.rt[i]].im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+        VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                      .renderPass = rp, .framebuffer = fb,
+                                      .renderArea = { { 0, 0 }, { w, h } } };
+        pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    }
     pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
     if (s_e2.have_vp && s_e2.vp[2] > 0.0f && s_e2.vp[3] > 0.0f) {
@@ -4588,8 +4658,9 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     } else {
         pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
     }
-    pvkCmdEndRenderPass(s_vk.cmd);
-    if (!batched) { vk_submit_and_wait(); return; }
+    if (!batched) { pvkCmdEndRenderPass(s_vk.cmd); vk_submit_and_wait(); return; }
+    /* Leave the pass open for the next draw; vk_rpc_close ends it. */
+    s_rpc.open = 1; s_rpc.rp = rp; s_rpc.fb = fb;
     s_eb.draws++;
     if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush();
 }
